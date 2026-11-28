@@ -79,6 +79,23 @@ def add_period(df, freq):
     return df
 
 
+def select_data(ga4, ads, landing_page, course_id, start, end, channels):
+    """画面の絞り込み(講座・期間・流入チャネル)。画面とテストで同じ処理を使う。"""
+    g = ga4[
+        (ga4["landing_page"] == landing_page)
+        & (ga4["date"] >= start)
+        & (ga4["date"] <= end)
+        & (ga4["channel"].isin(channels))
+    ]
+    a = ads[
+        (ads["course_id"] == course_id)
+        & (ads["date"] >= start)
+        & (ads["date"] <= end)
+        & (ads["channel"].isin(channels))
+    ]
+    return g, a
+
+
 def summarize(ga4, ads, by, freq="日"):
     """GA4と広告を日付×チャネルでつなぎ、byごとに合計して指標を計算する。
 

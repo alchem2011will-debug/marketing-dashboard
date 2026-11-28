@@ -79,18 +79,7 @@ with st.sidebar:
     )
 
 # ---------- 絞り込んだデータ ----------
-g = ga4[
-    (ga4["landing_page"] == landing_page)
-    & (ga4["date"] >= start)
-    & (ga4["date"] <= end)
-    & (ga4["channel"].isin(channels))
-]
-a = ads[
-    (ads["course_id"] == course_id)
-    & (ads["date"] >= start)
-    & (ads["date"] <= end)
-    & (ads["channel"].isin(channels))
-]
+g, a = M.select_data(ga4, ads, landing_page, course_id, start, end, channels)
 if g.empty:
     st.warning("この条件に当てはまるデータがありません。")
     st.stop()
