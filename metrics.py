@@ -40,10 +40,11 @@ def load_data():
     """4種類のCSVを読み込み、日付の形式をそろえて返す。"""
     master = pd.read_csv(
         DATA_DIR / "course_master.csv",
+        encoding="utf-8-sig",
         parse_dates=["recruitment_start", "recruitment_end", "course_start"],
     )
 
-    ga4 = pd.read_csv(DATA_DIR / "ga4_daily.csv")
+    ga4 = pd.read_csv(DATA_DIR / "ga4_daily.csv", encoding="utf-8-sig")
     # GA4だけ日付が 20251101 の形式なので、他と同じ日付型にそろえる
     ga4["date"] = pd.to_datetime(ga4["date"].astype(str), format="%Y%m%d")
     ga4 = ga4.rename(
@@ -55,11 +56,11 @@ def load_data():
         }
     )
 
-    ads = pd.read_csv(DATA_DIR / "ads_daily.csv", parse_dates=["date"])
+    ads = pd.read_csv(DATA_DIR / "ads_daily.csv", parse_dates=["date"], encoding="utf-8-sig")
     ads["channel"] = ads["platform"].map(PLATFORM_TO_CHANNEL)
     ads = ads.rename(columns={"cost_jpy": "cost", "platform_conversions": "platform_cv"})
 
-    apps = pd.read_csv(DATA_DIR / "applications_daily.csv", parse_dates=["date"])
+    apps = pd.read_csv(DATA_DIR / "applications_daily.csv", parse_dates=["date"], encoding="utf-8-sig")
     return master, ga4, ads, apps
 
 
@@ -222,3 +223,176 @@ def goal_progress(master, apps, as_of):
             }
         )
     return pd.DataFrame(rows)
+
+
+# ---------- データ更新時のチェック(M-4) ----------
+# 各CSVに必要な列(ここにない列は、あっても使いません)
+REQUIRED_COLUMNS = {
+    "course_master.csv": [
+        "course_id", "course_name", "landing_page", "term_id", "term_name",
+        "recruitment_start", "recruitment_end", "course_start",
+        "target_applications", "ad_budget_jpy",
+    ],
+    "ga4_daily.csv": [
+        "date", "landingPage", "sessionDefaultChannelGroup", "sessions", "totalUsers",
+        "newUsers", "engagedSessions", "keyEvents_form_start", "keyEvents_application_submit",
+    ],
+    "ads_daily.csv": [
+        "date", "platform", "campaign_name", "course_id", "term_id",
+        "impressions", "clicks", "cost_jpy", "platform_conversions",
+    ],
+    "applications_daily.csv": ["date", "course_id", "term_id", "applications"],
+}
+
+
+def check_files():
+    """CSVがそろっているか、必要な列があるかを確認する。問題の説明のリストを返す(空なら問題なし)。"""
+    problems = []
+    for name, columns in REQUIRED_COLUMNS.items():
+        path = DATA_DIR / name
+        if not path.exists():
+            problems.append(f"{name} が data フォルダにありません。")
+            continue
+        try:
+            header = list(pd.read_csv(path, nrows=0, encoding="utf-8-sig").columns)
+        except Exception as error:  # 文字コードや形式の問題
+            problems.append(f"{name} を読み込めません(UTF-8のCSVか確認してください): {error}")
+            continue
+        missing = [c for c in columns if c not in header]
+        if missing:
+            problems.append(f"{name} に必要な列がありません: {', '.join(missing)}")
+    return problems
+
+
+def data_signature():
+    """4つのCSVの更新日時とサイズ。ファイルを置き換えると変わるので、画面の再読み込みの合図に使う。"""
+    sig = []
+    for name in REQUIRED_COLUMNS:
+        path = DATA_DIR / name
+        if path.exists():
+            stat = path.stat()
+            sig.append((name, stat.st_mtime_ns, stat.st_size))
+    return tuple(sig)
+
+
+def file_info(master, ga4, ads, apps):
+    """データの状態(行数・最終日・ファイルの更新日時)の表を返す。"""
+    rows = []
+    for name, df in [
+        ("course_master.csv", master),
+        ("ga4_daily.csv", ga4),
+        ("ads_daily.csv", ads),
+        ("applications_daily.csv", apps),
+    ]:
+        path = DATA_DIR / name
+        modified = (pd.Timestamp(path.stat().st_mtime, unit="s") + pd.Timedelta(hours=9)) if path.exists() else pd.NaT
+        rows.append(
+            {
+                "ファイル": name,
+                "行数": len(df),
+                "最終日": df["date"].max() if "date" in df else pd.NaT,
+                "ファイルの更新日時(日本時間)": modified,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _ranges(dates):
+    """連続する日付を「2026-08-25〜2026-08-27」のようにまとめた文字列のリストにする。"""
+    dates = sorted(pd.Timestamp(d) for d in dates)
+    out, start, prev = [], None, None
+    for d in dates:
+        if start is None:
+            start = prev = d
+        elif (d - prev).days == 1:
+            prev = d
+        else:
+            out.append((start, prev))
+            start = prev = d
+    if start is not None:
+        out.append((start, prev))
+    return [f"{a:%Y-%m-%d}" if a == b else f"{a:%Y-%m-%d}〜{b:%Y-%m-%d}" for a, b in out]
+
+
+def validate_data(master, ga4, ads, apps):
+    """読み込んだデータに、集計を狂わせる問題がないか調べる。
+
+    返り値: 列「重要度・ファイル・内容」の表。重要度は次のとおり。
+      エラー: 数値が不正確になる(直してから使う)
+      警告:   欠けやずれ。気づかずに使うと判断を誤るおそれがある
+      情報:   知っておけばよいこと
+    """
+    issues = []
+
+    def add(level, file, message):
+        issues.append({"重要度": level, "ファイル": file, "内容": message})
+
+    # --- 講座目標マスタ ---
+    dup = master[master.duplicated("term_id", keep=False)]
+    if not dup.empty:
+        add("エラー", "course_master.csv", f"募集回ID(term_id)が重複しています: {', '.join(sorted(dup['term_id'].unique()))}")
+    reversed_ = master[master["recruitment_end"] < master["recruitment_start"]]
+    if not reversed_.empty:
+        add("エラー", "course_master.csv", f"募集終了日が募集開始日より前です: {', '.join(reversed_['term_id'])}")
+    if (master["target_applications"] <= 0).any():
+        add("エラー", "course_master.csv", "目標申込数が0以下の募集回があります。")
+
+    # --- 同じ日・同じ項目の重複行 ---
+    for df, key, name in [
+        (ga4, ["date", "landing_page", "channel"], "ga4_daily.csv"),
+        (ads, ["date", "platform", "campaign_name"], "ads_daily.csv"),
+        (apps, ["date", "term_id"], "applications_daily.csv"),
+    ]:
+        n = int(df.duplicated(key).sum())
+        if n:
+            add("エラー", name, f"同じ日付・項目の行が{n}行重複しています(同じ期間のデータを二重に入れていないか確認)。")
+
+    # --- マイナスの数値 ---
+    for df, cols, name in [
+        (ga4, ["sessions", "form_start", "submit"], "ga4_daily.csv"),
+        (ads, ["impressions", "clicks", "cost", "platform_cv"], "ads_daily.csv"),
+        (apps, ["applications"], "applications_daily.csv"),
+    ]:
+        if (df[cols] < 0).any().any():
+            add("エラー", name, "マイナスの数値があります。")
+
+    # --- マスタにない募集回 / LP ---
+    unknown = (set(ads["term_id"]) | set(apps["term_id"])) - set(master["term_id"])
+    if unknown:
+        add("エラー", "course_master.csv", f"広告・申込のデータにある募集回がマスタにありません: {', '.join(sorted(unknown))}(マスタに追加してください)")
+    unknown_lp = set(ga4["landing_page"]) - set(master["landing_page"])
+    if unknown_lp:
+        add("情報", "ga4_daily.csv", f"マスタにないLPのデータは画面に表示されません: {', '.join(sorted(unknown_lp))}")
+
+    # --- 数字のつじつま ---
+    bad = int(((ga4["form_start"] > ga4["sessions"]) | (ga4["submit"] > ga4["form_start"])).sum())
+    if bad:
+        add("警告", "ga4_daily.csv", f"「LP到達 ≧ フォーム遷移 ≧ 本申込」にならない行が{bad}行あります。")
+    bad = int((ads["clicks"] > ads["impressions"]).sum())
+    if bad:
+        add("警告", "ads_daily.csv", f"クリック数が表示回数より多い行が{bad}行あります。")
+
+    # --- データの最終日がそろっているか ---
+    ends = {"GA4": ga4["date"].max(), "広告": ads["date"].max(), "申込": apps["date"].max()}
+    if (max(ends.values()) - min(ends.values())).days >= 1:
+        text = "、".join(f"{k} {v:%Y-%m-%d}" for k, v in ends.items())
+        add("警告", "ga4/ads/applications", f"データの最終日がそろっていません({text})。最新の日だけ数字が足りない可能性があります。")
+
+    # --- 募集期間中の日付の欠け(現在 = 申込データの最終日) ---
+    as_of = apps["date"].max()
+    for _, t in master.iterrows():
+        if t["recruitment_start"] > as_of:
+            continue
+        days = pd.date_range(t["recruitment_start"], min(t["recruitment_end"], as_of))
+        have = {
+            "申込": set(apps.loc[apps["term_id"] == t["term_id"], "date"]),
+            "広告": set(ads.loc[ads["term_id"] == t["term_id"], "date"]),
+            "GA4": set(ga4.loc[ga4["landing_page"] == t["landing_page"], "date"]),
+        }
+        files = {"申込": "applications_daily.csv", "広告": "ads_daily.csv", "GA4": "ga4_daily.csv"}
+        for label, existing in have.items():
+            missing = [d for d in days if d not in existing]
+            if missing:
+                add("警告", files[label], f"{t['term_id']}: 募集期間中の{label}データが{len(missing)}日分ありません({'、'.join(_ranges(missing))})。")
+
+    return pd.DataFrame(issues, columns=["重要度", "ファイル", "内容"])

@@ -8,17 +8,13 @@ import pandas as pd
 import streamlit as st
 
 import metrics as M
+import ui
 
 st.set_page_config(page_title="目標進捗", layout="wide")
 st.title("目標進捗・ギャップ")
 
 
-@st.cache_data
-def get_data():
-    return M.load_data()
-
-
-master, ga4, ads, apps = get_data()
+master, ga4, ads, apps = ui.load_or_stop()
 as_of = apps["date"].max()  # データの最終日を「現在」とみなす
 prog = M.goal_progress(master, apps, as_of)
 

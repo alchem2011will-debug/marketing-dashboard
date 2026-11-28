@@ -2,18 +2,14 @@ import pandas as pd
 import streamlit as st
 
 import metrics as M
+import ui
 
 st.set_page_config(page_title="マーケ数値管理App", layout="wide")
 st.title("マーケ数値管理App")
 st.caption("講座LPごとの流入チャネル別の数値(開発・検証用のダミーデータ)")
 
 
-@st.cache_data
-def get_data():
-    return M.load_data()
-
-
-master, ga4, ads, apps = get_data()
+master, ga4, ads, apps = ui.load_or_stop()
 data_start, data_end = ga4["date"].min(), ga4["date"].max()
 
 
