@@ -7,6 +7,8 @@
 """
 import csv
 import datetime as dt
+import json
+import os
 import shutil
 import sys
 import tempfile
@@ -19,6 +21,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import insights as I  # noqa: E402
 import master_edit as E  # noqa: E402
 import metrics as M  # noqa: E402
 
@@ -504,6 +507,187 @@ class MasterEditTest(unittest.TestCase):
             [{"募集回": "D-2026A", "項目": "target_applications", "変更前": "9000", "変更後": "9500"}],
         )
         self.assertEqual(E.diff_rows(self.df, self.df), [])
+
+class InsightsTest(unittest.TestCase):
+    """インサイトの自動要約(O-2)。数字の計算と、要約の数字のチェックが正しく働くこと。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.master, cls.ga4, cls.ads, cls.apps = M.load_data()
+        cls.as_of = cls.apps["date"].max()
+        cls.facts = I.build_facts(cls.master, cls.ga4, cls.ads, cls.apps, "D-2026A", cls.as_of)
+
+    def ref_week(self, term_id, start, end):
+        """期間の合計(LP到達・フォーム開始・本申込・有料チャネルの本申込・広告費)を標準機能だけで数える。"""
+        term = next(r for r in read_csv("course_master.csv") if r["term_id"] == term_id)
+        out = dict(sessions=0, form_start=0, submit=0, paid_submit=0, cost=0)
+        for r in read_csv("ga4_daily.csv"):
+            if r["landingPage"] == term["landing_page"] and start <= ga4_date(r["date"]) <= end:
+                out["sessions"] += int(r["sessions"])
+                out["form_start"] += int(r["keyEvents_form_start"])
+                out["submit"] += int(r["keyEvents_application_submit"])
+                if r["sessionDefaultChannelGroup"] in ("Paid Search", "Paid Social"):
+                    out["paid_submit"] += int(r["keyEvents_application_submit"])
+        for r in read_csv("ads_daily.csv"):
+            if r["course_id"] == term["course_id"] and start <= iso(r["date"]) <= end:
+                out["cost"] += int(r["cost_jpy"])
+        return out
+
+    def test_week_numbers_match_independent_count(self):
+        last = self.as_of.date()
+        cur = self.ref_week("D-2026A", last - dt.timedelta(days=6), last)
+        prev = self.ref_week("D-2026A", last - dt.timedelta(days=13), last - dt.timedelta(days=7))
+        w = self.facts["week"]
+        for key in ["sessions", "form_start", "submit", "cost"]:
+            self.assertEqual(w["cur"][key], cur[key], key)
+            self.assertEqual(w["prev"][key], prev[key], key)
+        self.assertEqual(w["submit_diff"], cur["submit"] - prev["submit"])
+        self.assertAlmostEqual(w["cur"]["cvr_all"], round(cur["submit"] / cur["sessions"] * 100, 2), delta=1e-9)
+        self.assertAlmostEqual(w["cur"]["cpa"], round(cur["cost"] / cur["paid_submit"]), delta=1e-9)
+
+    def test_goal_numbers_match_screen(self):
+        prog = M.goal_progress(self.master, self.apps, self.as_of).set_index("term_id").loc["D-2026A"]
+        g = self.facts["goal"]
+        self.assertEqual(g["actual"], prog["actual"])
+        self.assertAlmostEqual(g["achieve"], round(prog["achieve"] * 100, 1), delta=1e-9)
+        self.assertEqual(g["judgement"], prog["judgement"])
+
+    def test_rule_based_summary_passes_the_check_for_every_term(self):
+        for term in self.master["term_id"]:
+            facts = I.build_facts(self.master, self.ga4, self.ads, self.apps, term, self.as_of)
+            self.assertEqual(I.verify_summary(I.rule_based_summary(facts), facts), [], term)
+
+    def test_check_catches_wrong_numbers_and_unknown_channels(self):
+        text = I.rule_based_summary(self.facts)
+        achieve = f"{self.facts['goal']['achieve']:.1f}%"
+        self.assertTrue(I.verify_summary(text.replace(achieve, "47.2%"), self.facts))
+        self.assertTrue(I.verify_summary(text + " 来週は約500件増える見込みです。", self.facts))
+        self.assertTrue(I.verify_summary("Referral が好調です。", {**self.facts, "channels": self.facts["channels"][:1]}))
+
+    def test_dates_and_wording_are_not_treated_as_numbers(self):
+        text = "2026年10月31日(10/31)時点で、1日あたり約172件、(1)の点です。"
+        self.assertEqual(I.verify_summary(text, self.facts), [])
+
+    def test_llm_text_with_correct_numbers_is_used(self):
+        good = I.rule_based_summary(self.facts) + "\nよい流れです。"
+        result = I.summarize_with_check(self.facts, use_llm=True, client=FakeBedrock(good))
+        self.assertEqual(result["source"], "llm")
+        self.assertEqual(result["problems"], [])
+
+    def test_llm_text_with_wrong_number_falls_back_to_rule_based(self):
+        bad = I.rule_based_summary(self.facts).replace("368件", "386件")
+        result = I.summarize_with_check(self.facts, use_llm=True, client=FakeBedrock(bad))
+        self.assertEqual(result["source"], "rule")
+        self.assertTrue(result["problems"])
+        self.assertEqual(result["text"], I.rule_based_summary(self.facts))
+
+    def test_llm_error_falls_back_to_rule_based(self):
+        result = I.summarize_with_check(self.facts, use_llm=True, client=FakeBedrock(error=RuntimeError("no credentials")))
+        self.assertEqual(result["source"], "rule")
+        self.assertIn("no credentials", result["llm_error"])
+
+    def test_no_llm_call_when_not_requested(self):
+        client = FakeBedrock("x")
+        I.summarize_with_check(self.facts, use_llm=False, client=client)
+        self.assertEqual(client.calls, 0)
+
+    def test_prompt_contains_only_calculated_facts(self):
+        prompt = I.build_prompt(self.facts)
+        self.assertIn("講座D", prompt)
+        self.assertIn("計算し直さない", prompt)
+        for secret in ["AWS_SECRET", "aws_access_key", "password"]:
+            self.assertNotIn(secret.lower(), prompt.lower())
+
+    def test_real_llm_written_samples(self):
+        """LLM(Claude)が、facts だけを材料に書いた文章の見本で、チェックを確かめる。
+
+        good: 数字がすべて合っている文章は、問題なしと判定される
+        wrong_number: 数字をわざと間違えた文章は、すべての間違いが見つかる
+        invented: 計算結果にない数字や、原因・予測の言い回しが入った文章は、問題ありと判定される
+        """
+        folder = ROOT / "tests" / "llm_samples"
+        read = lambda name: (folder / f"D-2026A_{name}.txt").read_text(encoding="utf-8")
+        self.assertEqual(I.verify_summary(read("good"), self.facts), [])
+        wrong = I.verify_summary(read("wrong_number"), self.facts)
+        for token in ["47.2", "13.8", "1,400", "386"]:
+            self.assertTrue(any(token in p for p in wrong), token)
+        invented = I.verify_summary(read("invented"), self.facts)
+        self.assertTrue(any("500" in p for p in invented))
+        self.assertTrue(any("見込み" in p for p in invented))
+
+    def test_known_limit_swapped_numbers_are_not_detected(self):
+        """既知の限界: 計算結果にある別の数字と取り違えた文章は、検出できない(資料にも書いてある)。"""
+        swapped = "達成率は61.0%で、標準は42.7%です。"
+        self.assertEqual(I.verify_summary(swapped, self.facts), [])
+
+    def test_gemini_request_and_response_without_real_network(self):
+        sent = {}
+
+        def fake_post(url, headers, body):
+            sent.update(url=url, headers=headers, body=body)
+            return {"candidates": [{"content": {"parts": [{"text": "考え中", "thought": True}, {"text": "要約です。"}]}, "finishReason": "STOP"}]}
+
+        text = I.gemini_summary(self.facts, api_key="TEST-KEY-123", model="gemini-test", post=fake_post)
+        self.assertEqual(text, "要約です。")  # 思考のメモは含めない
+        self.assertIn("models/gemini-test:generateContent", sent["url"])
+        self.assertEqual(sent["headers"], {"x-goog-api-key": "TEST-KEY-123"})
+        self.assertIn("講座D", sent["body"]["contents"][0]["parts"][0]["text"])
+        self.assertNotIn("TEST-KEY-123", sent["url"] + json.dumps(sent["body"], ensure_ascii=False))  # キーは本文・URLに入れない
+        self.assertNotIn("generationConfig", sent["body"])  # temperature などは送らない
+
+    def test_gemini_without_key_or_empty_answer_raises(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(RuntimeError):
+                I.gemini_summary(self.facts, post=lambda *a: {})
+        with self.assertRaises(RuntimeError):
+            I.gemini_summary(self.facts, api_key="k", post=lambda *a: {"candidates": []})
+        with self.assertRaises(RuntimeError):
+            I.gemini_summary(self.facts, api_key="k", post=lambda *a: {"candidates": [{"content": {"parts": []}}]})
+
+    def test_gemini_text_goes_through_the_number_check(self):
+        bad = I.rule_based_summary(self.facts).replace("368件", "386件")
+        generate = lambda f: I.gemini_summary(f, api_key="k", post=lambda *a: {"candidates": [{"content": {"parts": [{"text": bad}]}}]})
+        result = I.summarize_with_check(self.facts, use_llm=True, generate=generate)
+        self.assertEqual(result["source"], "rule")
+        self.assertTrue(result["problems"])
+
+    def test_providers_follow_environment(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertNotIn("Google Gemini", I.available_providers())
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}, clear=True):
+            self.assertIn("Google Gemini", I.available_providers())
+
+    def test_real_gemini_output_passes_and_disclaimer_is_not_speculation(self):
+        """実際にGemini(gemini-3.5-flash-lite)が返した文章。「原因はデータからは分かりません」は推測ではないので、問題にしない。"""
+        text = (ROOT / "tests" / "llm_samples" / "D-2026A_gemini_real.txt").read_text(encoding="utf-8")
+        self.assertEqual(I.verify_summary(text, self.facts), [])
+        self.assertTrue(I.verify_summary("原因はキャンペーンです。", self.facts))
+        self.assertEqual(I.verify_summary("原因はデータからは分かりません。", self.facts), [])
+
+    def test_prompt_has_glossary_and_japanese_headings(self):
+        """英語の項目名が文章に出ないよう、項目の意味と見出しをプロンプトで指示している。"""
+        prompt = I.build_prompt(self.facts)
+        for word in ["goal.gap_pt = ペース差", "focus = 注力すべきチャネル", "【目標に対する状況】", "【注力すべきチャネル】", "【特筆すべき変化】", "ジャッジメント"]:
+            self.assertIn(word, prompt)
+        self.assertIn("D-2026A", prompt)  # 数値データも含まれている
+
+    def test_not_enough_days_for_week_comparison(self):
+        facts = I.build_facts(self.master, self.ga4, self.ads, self.apps, "E-2027S", pd.Timestamp("2026-10-05"))
+        self.assertIsNone(facts["week"])
+        self.assertIn("前の週との比較はまだできません", I.rule_based_summary(facts))
+
+
+class FakeBedrock:
+    """Amazon Bedrock の代わりをする、テスト用の部品(本物には接続しない)。"""
+
+    def __init__(self, text="", error=None):
+        self.text, self.error, self.calls = text, error, 0
+
+    def converse(self, **kwargs):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return {"output": {"message": {"content": [{"text": self.text}]}}}
 
 if __name__ == "__main__":
     unittest.main()
