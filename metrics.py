@@ -5,6 +5,7 @@
 """
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 DATA_DIR = Path(__file__).parent / "data"
@@ -118,3 +119,106 @@ def with_total(by_channel):
     total = by_channel[ADDITIVE_COLS].sum().to_frame().T
     total.insert(0, "channel", "合計")
     return pd.concat([by_channel, add_ratios(total)], ignore_index=True)
+
+
+# ---------- 目標進捗(M-3) ----------
+# ペース差(= 達成率 − 標準達成率)がこの値以下なら、遅れの判定にする
+ALERT_GAP = -0.10  # 遅れ(赤)
+WARN_GAP = -0.05  # 注意(黄)
+
+
+def judge(status, achieve, gap):
+    """募集回の状態と数字から、判定の言葉を返す。"""
+    if status == "募集前":
+        return "募集前"
+    if status == "終了":
+        return "達成" if achieve >= 1 else "未達"
+    if gap <= ALERT_GAP:
+        return "遅れ"
+    if gap <= WARN_GAP:
+        return "注意"
+    return "順調"
+
+
+def standard_curve(master, apps, as_of):
+    """過去の終了した募集回が、期間中にどう申込を積み上げたかの平均を返す。
+
+    返り値: (経過率 0〜1 を101等分した値, その時点の累計申込数が最終申込数に占める割合の平均)
+    募集締切の直前は申込が増えるため、この曲線は直線より下に膨らむ。
+    終了した募集回がなければ、直線(経過率そのまま)を返す。
+    """
+    grid = np.linspace(0, 1, 101)
+    curves = []
+    for _, t in master.iterrows():
+        if t["recruitment_end"] >= as_of:
+            continue  # 終了した募集回だけを使う
+        days = pd.date_range(t["recruitment_start"], t["recruitment_end"])
+        daily = (
+            apps[apps["term_id"] == t["term_id"]]
+            .set_index("date")["applications"]
+            .reindex(days, fill_value=0)
+        )
+        if daily.sum() == 0:
+            continue
+        cumulative = (daily.cumsum() / daily.sum()).to_numpy()
+        elapsed = np.arange(1, len(days) + 1) / len(days)
+        curves.append(np.interp(grid, np.r_[0, elapsed], np.r_[0, cumulative]))
+    if not curves:
+        return grid, grid
+    return grid, np.mean(curves, axis=0)
+
+
+def goal_progress(master, apps, as_of):
+    """募集回ごとの目標進捗を計算する。
+
+    as_of: 「現在」とみなす日(データの最終日)
+    目標との比較には、GA4ではなく申込システムの実数(applications_daily)を使う。
+    標準達成率: 過去の募集回の平均的な進み方で、この経過率なら達成しているはずの割合
+                (過去の募集回が目標どおりに終わったと仮定した値)
+    """
+    as_of = pd.Timestamp(as_of)
+    grid, curve = standard_curve(master, apps, as_of)
+    rows = []
+    for _, t in master.iterrows():
+        start, end = t["recruitment_start"], t["recruitment_end"]
+        total_days = (end - start).days + 1
+
+        if as_of < start:
+            status, elapsed = "募集前", 0
+        elif as_of <= end:
+            status, elapsed = "募集中", (as_of - start).days + 1
+        else:
+            status, elapsed = "終了", total_days
+
+        mine = apps[(apps["term_id"] == t["term_id"]) & (apps["date"] <= as_of)]
+        actual = int(mine["applications"].sum())
+        target = int(t["target_applications"])
+        achieve = actual / target
+        elapsed_rate = elapsed / total_days
+        expected = float(np.interp(elapsed_rate, grid, curve))
+        gap = achieve - expected
+
+        remaining_days = (end - as_of).days if status == "募集中" else 0
+        required = max(target - actual, 0) / remaining_days if remaining_days > 0 else float("nan")
+        current = actual / elapsed if elapsed > 0 else float("nan")
+
+        rows.append(
+            {
+                "course_name": t["course_name"],
+                "term_id": t["term_id"],
+                "start": start,
+                "end": end,
+                "status": status,
+                "target": target,
+                "actual": actual,
+                "achieve": achieve,
+                "elapsed_rate": elapsed_rate,
+                "expected": expected,
+                "gap": gap,
+                "remaining_days": remaining_days,
+                "required_per_day": required,
+                "current_per_day": current,
+                "judgement": judge(status, achieve, gap),
+            }
+        )
+    return pd.DataFrame(rows)
