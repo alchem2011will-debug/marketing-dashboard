@@ -447,11 +447,17 @@ def gemini_summary(facts, api_key=None, model=None, post=None):
     return text
 
 
-def available_providers():
-    """いま使えるLLMの名前と、facts から文章を作る関数の辞書(使えないものは含めない)。"""
+def available_providers(api_key=None, model=None):
+    """いま使えるLLMの名前と、facts から文章を作る関数の辞書(使えないものは含めない)。
+
+    api_key / model は、画面で入力された値を渡すために使う(省略すると環境変数から読む)。
+    """
+    import functools
+
     providers = {}
-    if gemini_api_key():
-        providers["Google Gemini"] = gemini_summary
+    key = api_key or gemini_api_key()
+    if key:
+        providers["Google Gemini"] = functools.partial(gemini_summary, api_key=key, model=model)
     if bedrock_available():
         providers["Amazon Bedrock"] = llm_summary
     return providers

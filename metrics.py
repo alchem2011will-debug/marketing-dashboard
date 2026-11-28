@@ -36,15 +36,16 @@ PERCENT_COLS = ["cvr1", "cvr2", "cvr_all"]
 ADDITIVE_COLS = ["sessions", "form_start", "submit", "paid_submit", "cost", "platform_cv"]
 
 
-def load_data():
-    """4種類のCSVを読み込み、日付の形式をそろえて返す。"""
+def load_data(data_dir=None):
+    """4種類のCSVを読み込み、日付の形式をそろえて返す。data_dir を省略すると data フォルダを使う。"""
+    folder = Path(data_dir) if data_dir else DATA_DIR
     master = pd.read_csv(
-        DATA_DIR / "course_master.csv",
+        folder / "course_master.csv",
         encoding="utf-8-sig",
         parse_dates=["recruitment_start", "recruitment_end", "course_start"],
     )
 
-    ga4 = pd.read_csv(DATA_DIR / "ga4_daily.csv", encoding="utf-8-sig")
+    ga4 = pd.read_csv(folder / "ga4_daily.csv", encoding="utf-8-sig")
     # GA4だけ日付が 20251101 の形式なので、他と同じ日付型にそろえる
     ga4["date"] = pd.to_datetime(ga4["date"].astype(str), format="%Y%m%d")
     ga4 = ga4.rename(
@@ -56,11 +57,11 @@ def load_data():
         }
     )
 
-    ads = pd.read_csv(DATA_DIR / "ads_daily.csv", parse_dates=["date"], encoding="utf-8-sig")
+    ads = pd.read_csv(folder / "ads_daily.csv", parse_dates=["date"], encoding="utf-8-sig")
     ads["channel"] = ads["platform"].map(PLATFORM_TO_CHANNEL)
     ads = ads.rename(columns={"cost_jpy": "cost", "platform_conversions": "platform_cv"})
 
-    apps = pd.read_csv(DATA_DIR / "applications_daily.csv", parse_dates=["date"], encoding="utf-8-sig")
+    apps = pd.read_csv(folder / "applications_daily.csv", parse_dates=["date"], encoding="utf-8-sig")
     return master, ga4, ads, apps
 
 
@@ -196,12 +197,13 @@ def _daily_by_term(apps):
     return {term: part.droplevel(0) for term, part in daily.groupby(level=0)}
 
 
-def standard_curve(master, apps, as_of):
+def standard_curve(master, apps, as_of, exclude=None):
     """過去の終了した募集回が、期間中にどう申込を積み上げたかの平均を返す。
 
     返り値: (経過率 0〜1 を101等分した値, その時点の累計申込数が最終申込数に占める割合の平均)
     募集締切の直前は申込が増えるため、この曲線は直線より下に膨らむ。
     終了した募集回がなければ、直線(経過率そのまま)を返す。
+    exclude に募集回IDを渡すと、その回だけ除いて作る(着地予測の過去検証で、答えを見ないために使う)。
     """
     grid = np.linspace(0, 1, 101)
     curves = []
@@ -209,7 +211,7 @@ def standard_curve(master, apps, as_of):
     for _, t in master.iterrows():
         if t["recruitment_end"] >= as_of:
             continue  # 終了した募集回だけを使う
-        if t["term_id"] not in by_term:
+        if t["term_id"] not in by_term or t["term_id"] == exclude:
             continue
         days = pd.date_range(t["recruitment_start"], t["recruitment_end"])
         daily = by_term[t["term_id"]].reindex(days, fill_value=0)
@@ -221,6 +223,93 @@ def standard_curve(master, apps, as_of):
     if not curves:
         return grid, grid
     return grid, np.mean(curves, axis=0)
+
+
+def forecast_from_progress(actual, elapsed_rate, grid, curve):
+    """着地予測 = これまでの累計申込数 ÷ (標準曲線が示す、この経過率での累計の割合)。
+
+    例: 標準では経過率50%で最終の40%に達する → 実績が2,000件なら 2,000 ÷ 0.4 = 5,000件で着地。
+    経過率が0%、または曲線が0のときは予測できないので None を返す。
+    """
+    share = float(np.interp(elapsed_rate, grid, curve))
+    if elapsed_rate <= 0 or share <= 0:
+        return None
+    return actual / share
+
+
+def forecast_final(master, apps, term_id, as_of):
+    """ある募集回の、募集終了時点の申込数の予測を返す(辞書)。
+
+    終了済みの回は予測の対象外(None)。募集前も None。
+    返り値: forecast(予測件数), forecast_rate(目標比), target, actual, elapsed_rate
+    """
+    row = master[master["term_id"] == term_id].iloc[0]
+    start, end = row["recruitment_start"], row["recruitment_end"]
+    if as_of < start or as_of >= end:
+        return None
+    total_days = (end - start).days + 1
+    elapsed_days = (as_of - start).days + 1
+    elapsed = elapsed_days / total_days
+    by_term = _daily_by_term(apps)
+    daily = by_term.get(term_id)
+    actual = int(daily[daily.index <= as_of].sum()) if daily is not None else 0
+    grid, curve = standard_curve(master, apps, as_of, exclude=term_id)
+    f = forecast_from_progress(actual, elapsed, grid, curve)
+    if f is None:
+        return None
+    return {
+        "term_id": term_id, "forecast": f, "forecast_rate": f / row["target_applications"],
+        "target": int(row["target_applications"]), "actual": actual, "elapsed_rate": elapsed,
+    }
+
+
+BACKTEST_POINTS = (0.3, 0.5, 0.7, 0.9)
+
+
+def backtest_forecast(master, apps, as_of, points=BACKTEST_POINTS):
+    """終了済みの募集回で「経過率○%の時点で予測していたら、最終結果とどれだけずれたか」を調べる。
+
+    その回自身は標準曲線から除く(答えを見ずに予測する)。比較用に、
+    直線(経過率で割るだけ)と、直近7日のペースを延ばす方法の誤差も出す。
+    返り値: 1行=募集回×経過率 の表(final, forecast, error_rate, linear_error, recent7_error)
+    """
+    by_term = _daily_by_term(apps)
+    rows = []
+    for _, t in master.iterrows():
+        if t["recruitment_end"] >= as_of or t["term_id"] not in by_term:
+            continue
+        days = pd.date_range(t["recruitment_start"], t["recruitment_end"])
+        d = by_term[t["term_id"]].reindex(days, fill_value=0).to_numpy()
+        final, n = d.sum(), len(d)
+        if final == 0:
+            continue
+        grid, curve = standard_curve(master, apps, as_of, exclude=t["term_id"])
+        for r in points:
+            k = int(round(r * n))
+            if k < 7:
+                continue
+            cum, el = d[:k].sum(), k / n
+            f = forecast_from_progress(cum, el, grid, curve)
+            if f is None:
+                continue
+            lin = cum / el
+            rec = cum + d[k - 7:k].mean() * (n - k)
+            rows.append({
+                "term_id": t["term_id"], "point": r, "final": int(final), "forecast": f,
+                "error_rate": (f - final) / final,
+                "linear_error": (lin - final) / final,
+                "recent7_error": (rec - final) / final,
+            })
+    return pd.DataFrame(rows)
+
+
+def backtest_summary(bt):
+    """経過率ごとの平均誤差・最大誤差(絶対値)をまとめる。"""
+    g = bt.assign(a=bt["error_rate"].abs(), l=bt["linear_error"].abs(), r=bt["recent7_error"].abs()).groupby("point")
+    return pd.DataFrame({
+        "mean_abs": g["a"].mean(), "max_abs": g["a"].max(),
+        "linear_mean_abs": g["l"].mean(), "recent7_mean_abs": g["r"].mean(),
+    })
 
 
 def goal_progress(master, apps, as_of):
@@ -368,11 +457,12 @@ REQUIRED_COLUMNS = {
 }
 
 
-def check_files():
+def check_files(data_dir=None):
     """CSVがそろっているか、必要な列があるかを確認する。問題の説明のリストを返す(空なら問題なし)。"""
+    folder = Path(data_dir) if data_dir else DATA_DIR
     problems = []
     for name, columns in REQUIRED_COLUMNS.items():
-        path = DATA_DIR / name
+        path = folder / name
         if not path.exists():
             problems.append(f"{name} が data フォルダにありません。")
             continue

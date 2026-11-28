@@ -21,6 +21,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import data_update as U  # noqa: E402
 import insights as I  # noqa: E402
 import master_edit as E  # noqa: E402
 import metrics as M  # noqa: E402
@@ -675,6 +676,100 @@ class InsightsTest(unittest.TestCase):
         facts = I.build_facts(self.master, self.ga4, self.ads, self.apps, "E-2027S", pd.Timestamp("2026-10-05"))
         self.assertIsNone(facts["week"])
         self.assertIn("前の週との比較はまだできません", I.rule_based_summary(facts))
+
+
+class ForecastTest(unittest.TestCase):
+    """O-3 着地予測。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.master, cls.ga4, cls.ads, cls.apps = M.load_data()[:4]
+        cls.as_of = cls.apps["date"].max()
+
+    def test_forecast_formula(self):
+        grid = [0.0, 0.5, 1.0]
+        curve = [0.0, 0.4, 1.0]
+        self.assertAlmostEqual(M.forecast_from_progress(2000, 0.5, grid, curve), 5000)
+        self.assertIsNone(M.forecast_from_progress(0, 0.0, grid, curve))
+
+    def test_only_ongoing_terms_are_forecast(self):
+        self.assertIsNone(M.forecast_final(self.master, self.apps, "A-2026S", self.as_of))
+        f = M.forecast_final(self.master, self.apps, "D-2026A", self.as_of)
+        self.assertIsNotNone(f)
+        self.assertGreater(f["forecast"], f["actual"])
+        self.assertAlmostEqual(f["forecast_rate"], f["forecast"] / f["target"])
+
+    def test_exclude_removes_own_term_from_curve(self):
+        _, c_all = M.standard_curve(self.master, self.apps, self.as_of)
+        _, c_ex = M.standard_curve(self.master, self.apps, self.as_of, exclude="A-2026S")
+        self.assertFalse((c_all == c_ex).all())
+
+    def test_backtest_shape_and_accuracy(self):
+        bt = M.backtest_forecast(self.master, self.apps, self.as_of)
+        self.assertEqual(set(bt["term_id"]), {"A-2026S", "A-2026A", "B-2026S", "B-2026A", "C-2026"})
+        self.assertEqual(len(bt), 5 * 4)
+        s = M.backtest_summary(bt)
+        self.assertTrue((s["mean_abs"] < 0.05).all())
+        self.assertTrue((s["mean_abs"] < s["recent7_mean_abs"]).all())
+        self.assertLess(s.loc[0.9, "max_abs"], 0.05)
+
+
+class DataUpdateTest(unittest.TestCase):
+    """画面からのCSVアップロード(チェックしてから反映)。本物のdataは書き換えない。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.dir = self.tmp / "data"
+        shutil.copytree(M.DATA_DIR, self.dir, ignore=shutil.ignore_patterns("backup"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.apps_text = (self.dir / "applications_daily.csv").read_text(encoding="utf-8-sig")
+
+    def test_valid_upload_can_be_applied_with_backup(self):
+        lines = self.apps_text.strip().splitlines()
+        last = lines[-1].split(",")
+        new_day = (pd.Timestamp(last[0]) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        new = "\n".join(lines + [",".join([new_day] + last[1:])]) + "\n"
+        uploads = {"applications_daily.csv": new.encode("utf-8")}
+        staged = U.stage(uploads, self.dir)
+        self.assertEqual(staged["problems"], [])
+        self.assertEqual(staged["after"]["applications_daily.csv"][0], staged["before"]["applications_daily.csv"][0] + 1)
+        backup = U.apply_upload(uploads, self.dir, now=dt.datetime(2026, 11, 29, 12, 0, 0))
+        self.assertEqual((backup / "applications_daily.csv").read_text(encoding="utf-8-sig"), self.apps_text)
+        self.assertEqual((self.dir / "applications_daily.csv").read_bytes(), uploads["applications_daily.csv"])
+
+    def test_duplicate_rows_are_blocked_and_nothing_changes(self):
+        lines = self.apps_text.strip().splitlines()
+        bad = ("\n".join(lines + [lines[-1]]) + "\n").encode("utf-8")
+        staged = U.stage({"applications_daily.csv": bad}, self.dir)
+        self.assertFalse(U.can_apply(staged))
+        with self.assertRaises(ValueError):
+            U.apply_upload({"applications_daily.csv": bad}, self.dir)
+        self.assertEqual((self.dir / "applications_daily.csv").read_text(encoding="utf-8-sig"), self.apps_text)
+        self.assertFalse((self.dir / "backup").exists())
+
+    def test_missing_column_and_unknown_names(self):
+        staged = U.stage({"applications_daily.csv": b"date,term_id\n2026-01-01,A-2026S\n", "memo.csv": b"x"}, self.dir)
+        self.assertTrue(any("applications" in p for p in staged["problems"]))
+        self.assertEqual(staged["unknown"], ["memo.csv"])
+        self.assertFalse(U.can_apply(staged))
+
+    def test_no_known_files(self):
+        staged = U.stage({"other.csv": b"a"}, self.dir)
+        self.assertEqual(staged["accepted"], [])
+        self.assertFalse(U.can_apply(staged))
+
+    def test_typed_api_key_and_model_are_used_for_gemini(self):
+        seen = {}
+
+        def fake_post(url, headers, body):
+            seen.update(url=url, key=headers["x-goog-api-key"])
+            return {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+
+        providers = I.available_providers(api_key="typed-key", model="gemini-test")
+        with mock.patch.object(I, "_http_post", fake_post), mock.patch.object(I, "build_prompt", lambda f: "p"):
+            self.assertEqual(providers["Google Gemini"]({}), "ok")
+        self.assertEqual(seen["key"], "typed-key")
+        self.assertIn("gemini-test", seen["url"])
 
 
 class FakeBedrock:

@@ -68,6 +68,56 @@ for _, r in ongoing.iterrows():
             f"(これまでの平均は1日あたり約{fmt_num(r['current_per_day'])}件)。"
         )
 
+# ---------- 着地予測(O-3) ----------
+st.subheader("着地予測(募集終了時の申込数の目安)")
+st.caption(
+    "過去の終了した募集回の「申込の積み上がり方」の平均を使い、"
+    "「今の実績 ÷ 標準ではこの時点で最終の何%に達しているか」で最終の申込数を見積もります。"
+    "目安であり、上の「遅れ/注意/順調」の判定には使っていません。"
+)
+bt = M.backtest_forecast(master, apps, as_of)
+bt_sum = M.backtest_summary(bt) if not bt.empty else None
+for _, r in ongoing.iterrows():
+    f = M.forecast_final(master, apps, r["term_id"], as_of)
+    if f is None:
+        st.info(f"{r['course_name']}({r['term_id']}): 予測するための実績がまだ足りません。")
+        continue
+    with st.container(border=True):
+        c = st.columns(3)
+        c[0].metric(f"{r['course_name']}({r['term_id']}) 予測着地", fmt_num(f["forecast"], "件"))
+        c[1].metric("目標に対する予測", fmt_pct(f["forecast_rate"]))
+        c[2].metric("目標", fmt_num(f["target"], "件"))
+        if bt_sum is not None:
+            near = bt_sum.index[abs(bt_sum.index - f["elapsed_rate"]).argmin()]
+            err = bt_sum.loc[near, "max_abs"]
+            st.caption(
+                f"過去の{bt['term_id'].nunique()}回で検証すると、経過率{near:.0%}時点の予測は"
+                f"最大で±{err:.1%}ずれました。"
+                f"今回の予測なら、およそ{f['forecast'] * (1 - err):,.0f}〜{f['forecast'] * (1 + err):,.0f}件の幅で見てください。"
+            )
+        if f["forecast_rate"] < 1:
+            st.warning(f"このペースだと目標に約{f['target'] - f['forecast']:,.0f}件届かない見込みです。")
+        else:
+            st.success("このペースなら目標に届く見込みです。")
+
+if bt_sum is not None:
+    with st.expander("予測の精度(過去の募集回での検証)"):
+        shown = pd.DataFrame(
+            {
+                "経過率": [f"{i:.0%}" for i in bt_sum.index],
+                "この方法の平均誤差": bt_sum["mean_abs"].map(fmt_pct),
+                "この方法の最大誤差": bt_sum["max_abs"].map(fmt_pct),
+                "比較: 直線で延ばす(平均)": bt_sum["linear_mean_abs"].map(fmt_pct),
+                "比較: 直近7日のペース(平均)": bt_sum["recent7_mean_abs"].map(fmt_pct),
+            }
+        )
+        st.dataframe(shown, hide_index=True, width="stretch")
+        st.caption(
+            "各募集回を、その回自身を除いた平均曲線で予測した結果です(答えを見ない検証)。"
+            f"検証できたのは終了済みの{bt['term_id'].nunique()}回だけで、過去の回は形が似ていたため、"
+            "実際の誤差はこれより大きくなる可能性があります。広告や施策を大きく変えた場合も当たりにくくなります。"
+        )
+
 # ---------- 全募集回の一覧 ----------
 st.subheader("全募集回の一覧")
 ongoing_part = prog[prog["status"] != "終了"].sort_values("gap")

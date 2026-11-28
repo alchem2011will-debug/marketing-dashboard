@@ -34,25 +34,48 @@ term_id = st.selectbox(
 facts = I.build_facts(master, ga4, ads, apps, term_id, as_of)
 
 # ---------- LLMを使うかどうか ----------
-providers = I.available_providers()
-use_llm, provider = False, None
-with st.container(border=True):
-    if providers:
-        use_llm = st.checkbox("LLMで文章を整える")
-        if use_llm:
-            provider = st.selectbox("使うLLM", list(providers))
-        st.caption(
-            "LLMには、計算済みの集計値(件数・割合など)だけを送ります。個人情報や認証情報は送りません。"
-            "APIキーは環境変数(Gemini: GEMINI_API_KEY)で渡し、コードやリポジトリには書きません。"
-            "Geminiのモデルは環境変数 GEMINI_MODEL で変えられます。"
-        )
-    else:
-        st.info(
-            "LLMで文章を整える機能は、いまは使えません(GEMINI_API_KEY が設定されておらず、AWS用のライブラリ boto3 も入っていないため)。"
-            "下の要約は、コードだけで作った文章です。設定の方法は、画面の下の説明か README にあります。"
-        )
+import os
 
-key = f"insight_{term_id}_{provider}"
+with st.container(border=True):
+    st.markdown("**LLMの設定(使わない場合は入力不要です)**")
+    typed_key = st.text_input(
+        "Gemini の APIキー", type="password", key="gemini_key_input",
+        placeholder="ここに貼り付けます(環境変数 GEMINI_API_KEY があれば空のままで使えます)",
+    )
+    api_key = typed_key.strip() or I.gemini_api_key()
+    default_model = os.environ.get("GEMINI_MODEL") or I.DEFAULT_GEMINI_MODEL
+    model_list = st.session_state.get("gemini_models")
+    if model_list:
+        model = st.selectbox("Gemini のモデル", model_list, index=model_list.index(default_model) if default_model in model_list else 0)
+    else:
+        model = st.text_input("Gemini のモデル", value=default_model, key="gemini_model_input").strip() or default_model
+    if api_key and st.button("このキーで使えるモデルを調べる"):
+        try:
+            st.session_state["gemini_models"] = I.list_gemini_models(api_key)
+            st.rerun()
+        except Exception as error:
+            st.error("モデルの一覧を取得できませんでした。キーが正しいか確認してください。")
+            st.code(str(error).replace(api_key, "***"))
+    st.caption(
+        "入力したキーは、この画面を開いている間だけ、アプリのメモリに置きます。ファイルには保存せず、画面を閉じると消えます。"
+        "LLMには、計算済みの集計値(件数・割合など)だけを送ります。個人情報は送りません。"
+        "自分のパソコンで動かしているときの使い方です。複数人で使うサーバーに置く場合は、画面での入力ではなく、"
+        "秘密情報の保管場所(Secrets Manager など)から渡します(説明資料のO-4)。チャットやGitHubには貼らないでください。"
+    )
+
+providers = I.available_providers(api_key=typed_key.strip() or None, model=model)
+use_llm, provider = False, None
+if providers:
+    use_llm = st.checkbox("LLMで文章を整える")
+    if use_llm:
+        provider = st.selectbox("使うLLM", list(providers))
+else:
+    st.info(
+        "LLMで文章を整える機能は、いまは使えません(APIキーが入力されておらず、AWS用のライブラリ boto3 も入っていないため)。"
+        "下の要約は、コードだけで作った文章です。"
+    )
+
+key = f"insight_{term_id}_{provider}_{model}"
 result = None
 if use_llm:
     if st.button("LLMで要約を作る", type="primary"):
@@ -75,9 +98,9 @@ else:
 if result["llm_error"]:
     st.warning(
         "LLMを使えなかったため、コードで作った要約を表示しています。"
-        "APIキー(GEMINI_API_KEY)やモデルの設定、通信できる環境かを確認してください。"
+        "APIキーやモデルの設定、通信できる環境かを確認してください。"
     )
-    st.code(result["llm_error"])
+    st.code(result["llm_error"].replace(api_key, "***") if api_key else result["llm_error"])
 if result["problems"]:
     st.warning("LLMの文章に、計算結果と合わない数字があったため、LLMの文章は使わず、コードで作った要約を表示しています。")
     for p in result["problems"]:
