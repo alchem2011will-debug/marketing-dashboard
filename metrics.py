@@ -141,6 +141,12 @@ def judge(status, achieve, gap):
     return "順調"
 
 
+def _daily_by_term(apps):
+    """募集回ごとの「日付 → 申込数」を1回の集計でまとめる(同じ日の行が重複していても合計する)。"""
+    daily = apps.groupby(["term_id", "date"])["applications"].sum()
+    return {term: part.droplevel(0) for term, part in daily.groupby(level=0)}
+
+
 def standard_curve(master, apps, as_of):
     """過去の終了した募集回が、期間中にどう申込を積み上げたかの平均を返す。
 
@@ -150,15 +156,14 @@ def standard_curve(master, apps, as_of):
     """
     grid = np.linspace(0, 1, 101)
     curves = []
+    by_term = _daily_by_term(apps)
     for _, t in master.iterrows():
         if t["recruitment_end"] >= as_of:
             continue  # 終了した募集回だけを使う
+        if t["term_id"] not in by_term:
+            continue
         days = pd.date_range(t["recruitment_start"], t["recruitment_end"])
-        daily = (
-            apps[apps["term_id"] == t["term_id"]]
-            .set_index("date")["applications"]
-            .reindex(days, fill_value=0)
-        )
+        daily = by_term[t["term_id"]].reindex(days, fill_value=0)
         if daily.sum() == 0:
             continue
         cumulative = (daily.cumsum() / daily.sum()).to_numpy()
@@ -179,6 +184,8 @@ def goal_progress(master, apps, as_of):
     """
     as_of = pd.Timestamp(as_of)
     grid, curve = standard_curve(master, apps, as_of)
+    # 現在までの申込数を、募集回ごとに1回の集計でまとめる
+    actual_by_term = apps[apps["date"] <= as_of].groupby("term_id")["applications"].sum()
     rows = []
     for _, t in master.iterrows():
         start, end = t["recruitment_start"], t["recruitment_end"]
@@ -191,8 +198,7 @@ def goal_progress(master, apps, as_of):
         else:
             status, elapsed = "終了", total_days
 
-        mine = apps[(apps["term_id"] == t["term_id"]) & (apps["date"] <= as_of)]
-        actual = int(mine["applications"].sum())
+        actual = int(actual_by_term.get(t["term_id"], 0))
         target = int(t["target_applications"])
         achieve = actual / target
         elapsed_rate = elapsed / total_days
@@ -380,14 +386,18 @@ def validate_data(master, ga4, ads, apps):
 
     # --- 募集期間中の日付の欠け(現在 = 申込データの最終日) ---
     as_of = apps["date"].max()
+    # 募集回(またはLP)ごとの日付を、先に1回でまとめておく(募集回ごとに全行を探すと、データが増えたとき遅い)
+    dates_apps = {k: set(v) for k, v in apps.groupby("term_id")["date"]}
+    dates_ads = {k: set(v) for k, v in ads.groupby("term_id")["date"]}
+    dates_ga4 = {k: set(v) for k, v in ga4.groupby("landing_page")["date"]}
     for _, t in master.iterrows():
         if t["recruitment_start"] > as_of:
             continue
         days = pd.date_range(t["recruitment_start"], min(t["recruitment_end"], as_of))
         have = {
-            "申込": set(apps.loc[apps["term_id"] == t["term_id"], "date"]),
-            "広告": set(ads.loc[ads["term_id"] == t["term_id"], "date"]),
-            "GA4": set(ga4.loc[ga4["landing_page"] == t["landing_page"], "date"]),
+            "申込": dates_apps.get(t["term_id"], set()),
+            "広告": dates_ads.get(t["term_id"], set()),
+            "GA4": dates_ga4.get(t["landing_page"], set()),
         }
         files = {"申込": "applications_daily.csv", "広告": "ads_daily.csv", "GA4": "ga4_daily.csv"}
         for label, existing in have.items():
