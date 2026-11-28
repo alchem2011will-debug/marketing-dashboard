@@ -129,14 +129,12 @@ wide = ts.pivot(index="period", columns="channel", values=chart_metric)
 wide = wide.dropna(axis=1, how="all")
 if chart_metric in ("sessions", "form_start", "submit"):
     wide = wide.fillna(0)  # 行がない日・週は「0件」
-if chart_metric in M.PERCENT_COLS:
-    wide = wide * 100  # 0.2 -> 20(%)
 if wide.empty:
     st.info("この指標は、選んだチャネルでは計算できません(CPAは有料チャネルのみ)。")
 else:
-    wide.index = wide.index.strftime("%Y-%m-%d")  # 横軸を「2026-07-06」の文字にする
-    st.line_chart(wide)
-    unit = "%" if chart_metric in M.PERCENT_COLS else ("円" if "cpa" in chart_metric else "件")
+    is_pct = chart_metric in M.PERCENT_COLS
+    unit = "%" if is_pct else ("円" if "cpa" in chart_metric else "件")
+    ui.line_chart(wide, ui.PCT_FORMAT if is_pct else ui.INT_FORMAT, x_is_date=True)
     st.caption(f"縦軸の単位: {unit}。週は月曜始まりで、期間の端は途中の週を含みます。")
 
 # ---------- チャネル別の表 ----------

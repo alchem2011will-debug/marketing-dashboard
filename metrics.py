@@ -139,6 +139,38 @@ def with_total(by_channel):
     return pd.concat([by_channel, add_ratios(total)], ignore_index=True)
 
 
+# ---------- キーイベント別の分析(R-1) ----------
+FUNNEL_STEPS = [
+    ("LP到達", "sessions"),
+    ("申込ボタンのクリック(form_start)", "form_start"),
+    ("本申込", "submit"),
+]
+
+
+def funnel_stages(row):
+    """合計の1行(sessions, form_start, submit)から、段階ごとの件数と転換率の表を作る。
+
+    step_rate:    1つ前の段階からの転換率(1行目は空)
+    overall_rate: LP到達に対する割合
+    lost:         前の段階から離脱した件数(1行目は空)
+    """
+    counts = [float(row[col]) for _, col in FUNNEL_STEPS]
+    first = counts[0]
+    out = []
+    for i, (name, col) in enumerate(FUNNEL_STEPS):
+        prev = counts[i - 1] if i else float("nan")
+        out.append(
+            {
+                "stage": name,
+                "count": counts[i],
+                "step_rate": counts[i] / prev if i and prev else float("nan"),
+                "overall_rate": counts[i] / first if first else float("nan"),
+                "lost": prev - counts[i] if i else float("nan"),
+            }
+        )
+    return pd.DataFrame(out)
+
+
 # ---------- 目標進捗(M-3) ----------
 # ペース差(= 達成率 − 標準達成率)がこの値以下なら、遅れの判定にする
 ALERT_GAP = -0.10  # 遅れ(赤)
@@ -246,6 +278,74 @@ def goal_progress(master, apps, as_of):
             }
         )
     return pd.DataFrame(rows)
+
+
+# ---------- 前回の募集回との比較(R-3) ----------
+def previous_term(master, term_id):
+    """同じ講座で、この募集回より前に始まった募集回のうち、いちばん新しいもの。なければ None。"""
+    this = master[master["term_id"] == term_id].iloc[0]
+    earlier = master[
+        (master["course_id"] == this["course_id"])
+        & (master["recruitment_start"] < this["recruitment_start"])
+    ]
+    if earlier.empty:
+        return None
+    return earlier.sort_values("recruitment_start").iloc[-1]
+
+
+def compare_with_previous(master, apps, term_id, as_of):
+    """この募集回と前回の募集回を、募集開始からの経過日数をそろえて比べる。
+
+    返り値: (一覧表, 要約の辞書)。前回の募集回がなければ (None, None)。
+    経過日数は募集開始日を1日目と数える。前回の募集期間が今回と違っても、日数でそろえる。
+    """
+    prev = previous_term(master, term_id)
+    if prev is None:
+        return None, None
+    cur = master[master["term_id"] == term_id].iloc[0]
+    as_of = pd.Timestamp(as_of)
+    by_term = _daily_by_term(apps)
+
+    def cumulative(term, last_day):
+        """募集開始日から last_day(含む)までの、日ごとの累計申込数。"""
+        days = pd.date_range(term["recruitment_start"], last_day)
+        daily = by_term.get(term["term_id"], pd.Series(dtype=float)).reindex(days, fill_value=0)
+        return daily.cumsum().to_numpy()
+
+    cur_last = min(as_of, cur["recruitment_end"])
+    elapsed = max((cur_last - cur["recruitment_start"]).days + 1, 0)
+    cur_cum = cumulative(cur, cur_last) if elapsed > 0 else np.array([])
+    prev_cum = cumulative(prev, prev["recruitment_end"])
+
+    n = max(len(cur_cum), len(prev_cum))
+    table = pd.DataFrame({"day": np.arange(1, n + 1)})
+    table["cur"] = pd.Series(cur_cum, dtype=float).reindex(range(n)).to_numpy()
+    table["prev"] = pd.Series(prev_cum, dtype=float).reindex(range(n)).to_numpy()
+    cur_target, prev_target = int(cur["target_applications"]), int(prev["target_applications"])
+    table["cur_rate"] = table["cur"] / cur_target
+    table["prev_rate"] = table["prev"] / prev_target
+
+    # 今日(経過日数 elapsed)の時点での比較。前回の募集期間が短いときは、前回の最終値と比べる
+    prev_at = float(prev_cum[min(elapsed, len(prev_cum)) - 1]) if elapsed > 0 else 0.0
+    cur_at = float(cur_cum[-1]) if elapsed > 0 else 0.0
+    summary = {
+        "prev_term_id": prev["term_id"],
+        "elapsed": elapsed,
+        "cur_total_days": (cur["recruitment_end"] - cur["recruitment_start"]).days + 1,
+        "prev_total_days": len(prev_cum),
+        "cur_at": cur_at,
+        "prev_at": prev_at,
+        "diff": cur_at - prev_at,
+        "diff_rate": (cur_at - prev_at) / prev_at if prev_at else float("nan"),
+        "cur_achieve": cur_at / cur_target,
+        "prev_achieve": prev_at / prev_target,
+        "prev_final": float(prev_cum[-1]),
+        "prev_final_achieve": float(prev_cum[-1]) / prev_target,
+        "cur_target": cur_target,
+        "prev_target": prev_target,
+        "prev_shorter": len(prev_cum) < elapsed,
+    }
+    return table, summary
 
 
 # ---------- データ更新時のチェック(M-4) ----------
